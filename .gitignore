@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+
+# Secrets and config
+.env
+*.env
+config_local.py
+
+# Data files - regenerated, not source code
+*.db
+*.db-journal
+watchdog.db
+council_tracker.db
+
+# Downloaded PDFs - cached, not source
+pdfs/
+*.pdf
+
+# OS junk
+Thumbs.db
+.DS_Store
+
+# VS Code settings (personal preference, not project)
+.vscode/

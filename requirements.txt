@@ -1,0 +1,22 @@
+# Northern Beaches Council Watchdog — Python dependencies
+#
+# Install with:   pip install -r requirements.txt
+# Tested with Python 3.11+
+
+# HTTP client
+requests>=2.31.0
+
+# HTML parsing
+beautifulsoup4>=4.12.0
+
+# PDF text extraction (imports as 'fitz')
+PyMuPDF>=1.24.0
+
+# Flask — for the Part 3 REST API
+flask>=3.0.0
+
+# .env file support
+python-dotenv>=1.0.0
+
+# Use Windows certificate store for HTTPS (fixes SSL errors on Windows)
+pip-system-certs>=4.0
