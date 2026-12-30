@@ -42,6 +42,21 @@ _MONTHS = {m: i for i, m in enumerate(
 
 DEBUG_LOG = Path("docspublished_debug.log")
 
+# Real minutes are hundreds of KB. The PDF viewer fetches files in small
+# ranges, so anything this small is only the first chunk, not the document.
+MIN_PDF_BYTES = 20_000
+
+
+def _valid_pdf(data: bytes | None) -> bool:
+    if not data or len(data) < MIN_PDF_BYTES or data[:4] != b"%PDF":
+        return False
+    try:
+        import fitz
+        with fitz.open(stream=data, filetype="pdf") as doc:
+            return doc.page_count > 0
+    except Exception:
+        return False
+
 
 def _iso(date_text: str) -> str | None:
     """'21 July 2026' → '2026-07-21'."""
@@ -186,30 +201,35 @@ def _capture_pdf(driver, timeout: int = 90) -> tuple[bytes | None, str | None, l
             elif method == "Network.loadingFinished":
                 finished.add(params.get("requestId"))
 
-        for rid, url in candidates.items():
-            if rid not in finished:
+        for rid, url in list(candidates.items()):
+            if rid not in finished and not (url and url.startswith("http")):
                 continue
-            # 1) Take the body straight from Chrome.
-            try:
-                body = driver.execute_cdp_cmd("Network.getResponseBody", {"requestId": rid})
-                data = (base64.b64decode(body["body"]) if body.get("base64Encoded")
-                        else body["body"].encode("latin-1"))
-                if data[:4] == b"%PDF":
-                    return data, url, seen
-            except Exception as exc:
-                log.debug("getResponseBody failed for %s — %s", url, exc)
-            # 2) Fall back to downloading it with the browser's cookies.
+            # 1) Download the whole file ourselves, with the browser's cookies.
+            #    (The viewer only asks for pieces of it at a time.)
             if url and url.startswith("http"):
                 try:
                     s = requests.Session()
                     s.headers.update(config.REQUEST_HEADERS)
                     for c in driver.get_cookies():
                         s.cookies.set(c["name"], c["value"], domain=c.get("domain"))
-                    r = s.get(url, timeout=90, headers={"Referer": config.DOCSPUBLISHED_URL})
-                    if r.ok and r.content[:4] == b"%PDF":
+                    r = s.get(url, timeout=120, headers={"Referer": config.DOCSPUBLISHED_URL})
+                    seen.append({"url": url, "mime": r.headers.get("Content-Type"),
+                                 "status": f"download {r.status_code}, {len(r.content)} bytes"})
+                    if r.ok and _valid_pdf(r.content):
                         return r.content, url, seen
                 except requests.RequestException as exc:
-                    log.debug("download failed for %s — %s", url, exc)
+                    seen.append({"url": url, "mime": None, "status": f"download failed: {exc}"})
+            # 2) Otherwise take the body straight from Chrome, if it's complete.
+            if rid in finished:
+                try:
+                    body = driver.execute_cdp_cmd("Network.getResponseBody", {"requestId": rid})
+                    data = (base64.b64decode(body["body"]) if body.get("base64Encoded")
+                            else body["body"].encode("latin-1"))
+                    if _valid_pdf(data):
+                        return data, url, seen
+                except Exception as exc:
+                    log.debug("getResponseBody failed for %s — %s", url, exc)
+            candidates.pop(rid, None)
         time.sleep(1)
 
     return None, None, seen
@@ -263,7 +283,7 @@ def fetch_minutes(since: str, dest_dir: Path, list_only: bool = False) -> list[d
 
         for iso, kind, title in wanted:
             local = dest_dir / f"OC_{iso}_{'EXT' if kind.startswith('Extra') else 'ORD'}_MIN.pdf"
-            if local.exists() and local.read_bytes()[:4] == b"%PDF":
+            if local.exists() and _valid_pdf(local.read_bytes()):
                 results.append({"date": iso, "meeting_type": kind,
                                 "url": config.DOCSPUBLISHED_URL, "path": local})
                 continue
@@ -284,10 +304,12 @@ def fetch_minutes(since: str, dest_dir: Path, list_only: bool = False) -> list[d
             data, url, seen = _capture_pdf(driver)
             if data:
                 local.write_bytes(data)
-                log.info("%s: saved minutes (%d KB)", iso, len(data) // 1024)
+                log.info("%s: saved minutes (%d KB) from %s", iso, len(data) // 1024, url)
                 results.append({"date": iso, "meeting_type": kind,
                                 "url": url or config.DOCSPUBLISHED_URL, "path": local})
             else:
+                if local.exists():
+                    local.unlink()
                 log.warning("%s: couldn't capture the minutes PDF", title)
                 debug.append(f"== {title}: no PDF captured. Responses seen:")
                 debug.extend(f"  {s.get('status')} {s.get('mime')} {s.get('url')}" for s in seen)

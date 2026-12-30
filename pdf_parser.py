@@ -855,7 +855,12 @@ def _parse_iso_date(date_str: str) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _store_meeting(conn, iso_date: str, meeting_type: str, url: str, local_path: Path) -> None:
-    """Insert one meeting row, extract its PDF text and parse the minutes."""
+    """Extract the PDF text; only if there is some, insert the meeting and parse it."""
+    text = extract_text(local_path)
+    if not text.strip():
+        log.warning("No text extracted from %s — not storing this meeting yet", local_path.name)
+        return
+
     conn.execute(
         "INSERT OR IGNORE INTO meetings (meeting_date, meeting_type, pdf_url, pdf_path, scraped_at) "
         "VALUES (?,?,?,?,?)",
@@ -869,13 +874,25 @@ def _store_meeting(conn, iso_date: str, meeting_type: str, url: str, local_path:
         (iso_date, meeting_type),
     ).fetchone()["id"]
 
-    text = extract_text(local_path)
-    if not text.strip():
-        log.warning("No text extracted from %s", local_path.name)
-        return
-
     parse_minutes(text, meeting_id, conn)
     log.info("Finished meeting %s (%s)", iso_date, meeting_type)
+
+
+def _remove_empty_meetings(conn, since: str) -> None:
+    """Drop meetings from `since` on that have no resolutions (a failed earlier
+    run), so they are fetched again instead of showing as empty."""
+    rows = conn.execute(
+        "SELECT m.id, m.meeting_date FROM meetings m "
+        "LEFT JOIN resolutions r ON r.meeting_id = m.id "
+        "WHERE m.meeting_date >= ? GROUP BY m.id HAVING COUNT(r.id) = 0",
+        (since,),
+    ).fetchall()
+    for row in rows:
+        for table in ("spending_mentions", "tender_awards"):
+            conn.execute(f"DELETE FROM {table} WHERE meeting_id=?", (row["id"],))
+        conn.execute("DELETE FROM meetings WHERE id=?", (row["id"],))
+        log.info("Removed empty meeting %s so it is fetched again", row["meeting_date"])
+    conn.commit()
 
 
 def _known(conn, iso_date: str, meeting_type: str | None = None) -> bool:
@@ -899,6 +916,7 @@ def run(conn) -> None:
     """
     pdf_dir = Path(config.PDF_DIR)
     cutover = config.DOCSPUBLISHED_FROM
+    _remove_empty_meetings(conn, cutover)
 
     # ── InfoCouncil (meetings up to June 2026) ────────────────────────────────
     links = []
