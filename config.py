@@ -55,6 +55,12 @@ INFOCOUNCIL_BASE = "https://northernbeaches.infocouncil.biz"
 NB_BASE          = "https://www.northernbeaches.nsw.gov.au"
 YOURSAY_BASE     = "https://yoursay.northernbeaches.nsw.gov.au"
 
+# From July 2026 the council publishes agendas and minutes on Docs Published
+# (a JavaScript app by Harbour Software) instead of InfoCouncil.
+DOCSPUBLISHED_URL = os.getenv("DOCSPUBLISHED_URL", "https://docspublished.com.au/northernbeaches")
+# Meetings on or after this date are fetched from Docs Published.
+DOCSPUBLISHED_FROM = os.getenv("DOCSPUBLISHED_FROM", "2026-07-01")
+
 # ── Part 1: news sources to scrape daily ─────────────────────────────────────
 
 SCRAPE_SOURCES = [

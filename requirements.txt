@@ -15,6 +15,10 @@ PyMuPDF>=1.24.0
 # Flask — for the Part 3 REST API
 flask>=3.0.0
 
+# Headless Chrome for the Docs Published meetings portal (JavaScript app).
+# PythonAnywhere ships Chrome; it recommends selenium 4.26.1.
+selenium>=4.20
+
 # .env file support
 python-dotenv>=1.0.0
 

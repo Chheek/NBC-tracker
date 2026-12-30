@@ -68,9 +68,23 @@ log = logging.getLogger(__name__)
 # Compiled regex patterns — tuned to the actual Northern Beaches minutes format
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Resolution start: "065/26 RESOLVED" or "021/26 RESOLVED - MOTION BE PUT"
-# \s* (zero-or-more) handles occasional PDFs where the space is missing: "141/25RESOLVED"
-_RES_START = re.compile(r"^(?P<num>\d{3}/\d{2})\s*RESOLVED\b", re.M)
+# Resolution start, two formats:
+#   InfoCouncil (to June 2026):     "065/26 RESOLVED" or "021/26 RESOLVED - MOTION BE PUT"
+#                                   (\s* handles PDFs with the space missing: "141/25RESOLVED")
+#   Docs Published (from July 2026): "RESOLVED 26/141"
+# Both are stored as NNN/YY (e.g. "141/26") so resolution numbers stay consistent.
+_RES_START = re.compile(
+    r"^(?:(?P<num>\d{3}/\d{2})\s*RESOLVED\b"
+    r"|RESOLVED\s+(?P<yy>\d{2})/(?P<seq>\d{1,4})\b)",
+    re.M,
+)
+
+
+def _res_num(m: "re.Match") -> str:
+    """Return the resolution number as NNN/YY whichever format matched."""
+    if m.group("num"):
+        return m.group("num")
+    return f"{int(m.group('seq')):03d}/{m.group('yy')}"
 
 # Mover / Seconder line immediately following the resolution header:
 #   "Cr Williams / Cr Robins"   or   "Cr De Luca / Cr Heins"
@@ -107,9 +121,14 @@ _ABSENT_SECTION = re.compile(
 _OUTCOME = re.compile(r"\b(?P<outcome>CARRIED|LOST)\b")
 _BY_EXCEPTION = re.compile(r"\bRESOLVED\s+BY\s+EXCEPTION\b", re.I)
 
-# Item headers: a line containing only a decimal number like "7.1" or "11.2",
-# followed immediately by the title on the next non-empty line.
-_ITEM_NUM_LINE = re.compile(r"^(?P<num>\d+\.\d+(?:\.\d+)?)\s*$", re.M)
+# Item headers, two formats:
+#   InfoCouncil:     "7.1" alone on a line, title on the next non-empty line
+#   Docs Published:  "ITEM 9.2  MONTHLY INVESTMENT AND FINANCE REPORT - MAY 2026"
+#                    (or "3.1  MINUTES OF ..."), title on the same line
+_ITEM_NUM_LINE = re.compile(
+    r"^(?:ITEM\s+)?(?P<num>\d+\.\d+(?:\.\d+)?)[ \t]*(?P<title>[A-Z][^\n]*)?$",
+    re.M,
+)
 
 # Conflict / disclosure of interest declarations
 _CONFLICT = re.compile(
@@ -375,9 +394,12 @@ def extract_text(pdf_path: Path) -> str:
 
 # Running page headers inserted by PyMuPDF when text flows across page breaks.
 # Example: "MINUTES OF NORTHERN BEACHES COUNCIL MEETING - 17 MARCH 2026 10 of 23"
+# Docs Published (from July 2026) uses
+# "MINUTES OF THE NORTHERN BEACHES COUNCIL MEETING - 21 JULY 2026" with the
+# page number on its own line.
 _PAGE_HEADER = re.compile(
-    r"MINUTES OF NORTHERN BEACHES COUNCIL MEETING\s*[-–]\s*"
-    r"\d{1,2}\s+\w+\s+\d{4}\s+\d+\s+of\s+\d+",
+    r"MINUTES OF (?:THE )?NORTHERN BEACHES COUNCIL MEETING\s*[-–]\s*"
+    r"\d{1,2}\s+\w+\s+\d{4}(?:\s+\d+\s+of\s+\d+)?",
     re.I,
 )
 
@@ -409,6 +431,11 @@ def _parse_cr_name_list(raw: str) -> list[tuple[str, str | None]]:
         return []
     if "unanimous" in text.lower():
         return [("__unanimous__", None)]
+
+    # Docs Published minutes add a head count: "... and Cr Heins (14)", "Nil (0)"
+    text = re.sub(r"\s*\(\s*\d+\s*\)\s*$", "", text).strip()
+    if text.lower() in ("nil", "none", "-", ""):
+        return []
 
     # Remove "Cr " prefix before each name
     text = re.sub(r"\bCr\s+", "", text)
@@ -465,7 +492,7 @@ def _split_resolution_blocks(text: str) -> tuple[str, list[tuple[str, str]]]:
     blocks: list[tuple[str, str]] = []
     for i, m in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        blocks.append((m.group("num"), text[m.start(): end]))
+        blocks.append((_res_num(m), text[m.start(): end]))
 
     return preamble, blocks
 
@@ -491,7 +518,13 @@ def _build_item_map(text: str) -> dict[str, str]:
         if not m:
             continue
         num = m.group("num")
-        # Scan forward for the next non-empty line as the title
+        # Docs Published: title on the same line (strip contents-page dot leaders)
+        same_line = (m.group("title") or "").strip()
+        same_line = re.sub(r"\s*\.{3,}\s*\d*\s*$", "", same_line).strip()
+        if same_line:
+            item_map[num] = same_line
+            continue
+        # InfoCouncil: scan forward for the next non-empty line as the title
         for j in range(i + 1, min(i + 5, len(lines))):
             candidate = lines[j].strip()
             if candidate and not _RES_START.match(candidate):
@@ -821,51 +854,97 @@ def _parse_iso_date(date_str: str) -> str:
 # Main orchestrator
 # ─────────────────────────────────────────────────────────────────────────────
 
-def run(conn) -> None:
-    """Full pipeline: discover → download → parse → store. Skips known meetings."""
-    pdf_dir = Path(config.PDF_DIR)
-    links   = get_minutes_pdf_links()
+def _store_meeting(conn, iso_date: str, meeting_type: str, url: str, local_path: Path) -> None:
+    """Insert one meeting row, extract its PDF text and parse the minutes."""
+    conn.execute(
+        "INSERT OR IGNORE INTO meetings (meeting_date, meeting_type, pdf_url, pdf_path, scraped_at) "
+        "VALUES (?,?,?,?,?)",
+        (iso_date, meeting_type, url, str(local_path),
+         datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
 
-    if not links:
-        log.warning("No Minutes PDF links found on infocouncil.biz")
+    meeting_id = conn.execute(
+        "SELECT id FROM meetings WHERE meeting_date=? AND meeting_type=?",
+        (iso_date, meeting_type),
+    ).fetchone()["id"]
+
+    text = extract_text(local_path)
+    if not text.strip():
+        log.warning("No text extracted from %s", local_path.name)
         return
+
+    parse_minutes(text, meeting_id, conn)
+    log.info("Finished meeting %s (%s)", iso_date, meeting_type)
+
+
+def _known(conn, iso_date: str, meeting_type: str | None = None) -> bool:
+    if meeting_type:
+        row = conn.execute(
+            "SELECT 1 FROM meetings WHERE meeting_date=? AND meeting_type=?",
+            (iso_date, meeting_type),
+        ).fetchone()
+    else:
+        row = conn.execute("SELECT 1 FROM meetings WHERE meeting_date=?", (iso_date,)).fetchone()
+    return row is not None
+
+
+def run(conn) -> None:
+    """
+    Full pipeline: discover → download → parse → store. Skips known meetings.
+
+    Meetings before config.DOCSPUBLISHED_FROM come from InfoCouncil; later
+    ones come from Docs Published, where the council moved its papers in
+    July 2026.
+    """
+    pdf_dir = Path(config.PDF_DIR)
+    cutover = config.DOCSPUBLISHED_FROM
+
+    # ── InfoCouncil (meetings up to June 2026) ────────────────────────────────
+    links = []
+    try:
+        links = get_minutes_pdf_links()
+    except Exception as exc:
+        log.error("InfoCouncil lookup failed — %s", exc)
 
     for link_info in links:
         iso_date = _parse_iso_date(link_info["date"])
-
-        existing = conn.execute(
-            "SELECT id FROM meetings WHERE meeting_date=?", (iso_date,)
-        ).fetchone()
-        if existing:
-            log.debug("Meeting %s already in DB — skipping", iso_date)
+        if iso_date >= cutover or _known(conn, iso_date):
             continue
-
-        log.info("Processing meeting: %s", iso_date)
-
+        log.info("Processing meeting: %s (InfoCouncil)", iso_date)
         local_path = download_pdf(link_info["url"], pdf_dir)
         if not local_path:
             log.warning("Could not download PDF for %s — skipping", iso_date)
             continue
+        _store_meeting(conn, iso_date, "Ordinary Council Meeting", link_info["url"], local_path)
 
-        conn.execute(
-            "INSERT OR IGNORE INTO meetings (meeting_date, pdf_url, pdf_path, scraped_at) "
-            "VALUES (?,?,?,?)",
-            (iso_date, link_info["url"], str(local_path),
-             datetime.now(timezone.utc).isoformat()),
-        )
-        conn.commit()
+    # ── Docs Published (meetings from July 2026) ──────────────────────────────
+    # Only look for meetings newer than the latest one already stored, so the
+    # daily run is quick once the backfill is done.
+    row = conn.execute(
+        "SELECT MAX(meeting_date) AS d FROM meetings WHERE meeting_date >= ?", (cutover,)
+    ).fetchone()
+    latest = row["d"] if row and row["d"] else None
+    # A meeting whose minutes aren't published yet isn't stored, so it is
+    # picked up on a later run.
+    from datetime import date, timedelta
+    since = date.fromisoformat(latest) if latest else date.fromisoformat(cutover) - timedelta(days=1)
 
-        meeting_id = conn.execute(
-            "SELECT id FROM meetings WHERE meeting_date=?", (iso_date,)
-        ).fetchone()["id"]
+    try:
+        import docspublished
+        found = docspublished.fetch_minutes(since.isoformat(), pdf_dir)
+    except ImportError as exc:
+        log.error("Docs Published needs selenium (pip install --user selenium) — %s", exc)
+        return
+    except Exception as exc:
+        log.error("Docs Published lookup failed — %s", exc, exc_info=True)
+        return
 
-        text = extract_text(local_path)
-        if not text.strip():
-            log.warning("No text extracted from %s", local_path.name)
+    for item in found:
+        if _known(conn, item["date"], item["meeting_type"]):
             continue
-
-        parse_minutes(text, meeting_id, conn)
-        log.info("Finished meeting %s", iso_date)
+        log.info("Processing meeting: %s %s (Docs Published)", item["date"], item["meeting_type"])
+        _store_meeting(conn, item["date"], item["meeting_type"], item["url"], item["path"])
 
 
 def main() -> None:
