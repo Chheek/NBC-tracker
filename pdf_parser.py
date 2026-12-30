@@ -86,6 +86,36 @@ def _res_num(m: "re.Match") -> str:
         return m.group("num")
     return f"{int(m.group('seq')):03d}/{m.group('yy')}"
 
+
+# The new minutes write "RESOLVED 26/159" where the old ones wrote
+# "159/26 RESOLVED". The website reads the resolution number from the start of
+# a tender's description in the old order, so tender descriptions are stored
+# that way whichever format the minutes use.
+_NEW_RES_PREFIX = re.compile(r"^RESOLVED\s+(?P<yy>\d{2})/(?P<seq>\d{1,4})\b")
+
+
+def _old_style_res_prefix(text: str) -> str:
+    """Turn a leading "RESOLVED 26/159" into "159/26 RESOLVED"."""
+    return _NEW_RES_PREFIX.sub(
+        lambda m: f"{int(m.group('seq')):03d}/{m.group('yy')} RESOLVED", text, count=1
+    )
+
+
+def _fix_tender_descriptions(conn) -> None:
+    """Rewrite stored tender descriptions that start with the new format."""
+    rows = conn.execute(
+        "SELECT id, description FROM tender_awards WHERE description LIKE 'RESOLVED %'"
+    ).fetchall()
+    fixed = 0
+    for row in rows:
+        new = _old_style_res_prefix(row["description"])
+        if new != row["description"]:
+            conn.execute("UPDATE tender_awards SET description=? WHERE id=?", (new, row["id"]))
+            fixed += 1
+    if fixed:
+        conn.commit()
+        log.info("Fixed resolution numbers on %d tender row(s)", fixed)
+
 # Mover / Seconder line immediately following the resolution header:
 #   "Cr Williams / Cr Robins"   or   "Cr De Luca / Cr Heins"
 # Names can be one or two words (De Luca, Van der Berg, etc.)
@@ -741,7 +771,7 @@ def _extract_tender_award(block: str, meeting_id: int, resolution_id: int | None
     s = (para_start + 2) if para_start >= 0 else 0
     e = block.find("\n\n", m_rft.end())
     raw_desc = block[s: e if e > 0 else m_rft.end() + 400]
-    description = re.sub(r"\s+", " ", raw_desc).strip()[:500]
+    description = _old_style_res_prefix(re.sub(r"\s+", " ", raw_desc).strip())[:500]
 
     conn.execute(
         "INSERT INTO tender_awards "
@@ -917,6 +947,7 @@ def run(conn) -> None:
     pdf_dir = Path(config.PDF_DIR)
     cutover = config.DOCSPUBLISHED_FROM
     _remove_empty_meetings(conn, cutover)
+    _fix_tender_descriptions(conn)
 
     # ── InfoCouncil (meetings up to June 2026) ────────────────────────────────
     links = []
